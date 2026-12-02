@@ -16,6 +16,7 @@ from rudp import make_udp_socket, send_file, serve_one
 
 def run_transfer(src_path: str, out_dir: str, *, sim: dict | None = None,
                  recv_sim: dict | None = None, seed: int = 1, receiver_idle: float = 5.0,
+                 recv_password: str | None = None, offer_timeout: float = 15,
                  **send_kwargs):
     """전송 하나를 끝까지 돌립니다. 반환: dict(ok, message, stats, received, net)"""
     rsock = make_udp_socket("127.0.0.1", 0)
@@ -27,8 +28,9 @@ def run_transfer(src_path: str, out_dir: str, *, sim: dict | None = None,
     result: dict = {}
 
     def receiver():
-        result["received"] = serve_one(r_net, out_dir, offer_timeout=15,
-                                       idle_timeout=receiver_idle, linger=0.3)
+        result["received"] = serve_one(r_net, out_dir, offer_timeout=offer_timeout,
+                                       idle_timeout=receiver_idle, linger=0.3,
+                                       password=recv_password)
 
     t = threading.Thread(target=receiver)
     t.start()
