@@ -1,0 +1,524 @@
+"""
+RUDP (Reliable UDP) - UDP 위에서 신뢰성 있게 파일을 보내는 프로토콜
+
+UDP는 '편지 한 통'을 던져 주는 게 전부입니다. 도착하는지, 순서대로 오는지, 몇 번 오는지 보장하지 않습니다.
+TCP가 대신 해 주던 일을 여기서 직접 합니다.
+
+    TCP가 해 주던 일        여기서 만든 것
+    ----------------------  ---------------------------------------------
+    메시지 경계가 없음       (UDP는 패킷 단위라 그대로 둠)
+    순서 보장               순서 번호(seq) + 받는 쪽 재조립 버퍼
+    손실 복구               ACK + 시간 초과(RTO) 재전송
+    파이프라이닝            슬라이딩 윈도우 (Selective Repeat)
+    적당한 타임아웃         RTT 측정으로 RTO 자동 조절 (RFC 6298, Karn 알고리즘)
+    네트워크 혼잡 대응       혼잡 제어 (slow start, 절반으로 줄이기)
+    연결 시작/종료          OFFER-ACCEPT, FIN-FIN_ACK
+    데이터 손상 검출        패킷마다 CRC32 + 마지막에 파일 전체 SHA-256
+
+패킷 구조 (15바이트 헤더 + 페이로드)
+    +------+------+-----------+-----------+-----------+----------------+
+    | 'RU' | type | sid (u32) | seq (u32) | crc (u32) | payload ...    |
+    +------+------+-----------+-----------+-----------+----------------+
+    sid: 전송 세션 번호. 늦게 도착한 옛 패킷이나 다른 전송의 패킷을 걸러 냅니다.
+    crc: 헤더(crc 칸은 0으로 놓고)와 페이로드의 CRC32. 틀리면 그 패킷은 없는 셈 칩니다.
+
+패킷 종류
+    OFFER   S→  "이 파일 보낼게요" (크기, SHA-256, 윈도우 크기, 조각 크기, 이름)
+    ACCEPT  →C  "받을 준비 됐어요"
+    DATA    S→  seq번째 조각
+    ACK     →C  "seq번째 받았어요" + 누적 확인(cum: 0~cum-1번은 전부 받았어요)
+    FIN     S→  "다 보냈어요"
+    FIN_ACK →C  "전부 받았고 검증 결과는 이래요"
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import random
+import socket
+import struct
+import time
+import zlib
+from dataclasses import dataclass
+from enum import IntEnum
+
+MAGIC = b"RU"
+HEADER = struct.Struct("!2sBIII")   # magic, type, sid, seq, crc
+HEADER_SIZE = HEADER.size           # 15
+
+# 조각 크기: 이더넷 MTU(1500) - IP(20) - UDP(8) - 우리 헤더(15) = 1457 이하여야 IP 단편화가 안 생깁니다.
+# 여유를 두고 1200을 기본으로 씁니다. (단편화되면 조각 하나만 잃어도 전체가 사라져 손실이 커집니다)
+DEFAULT_PAYLOAD = 1200
+MAX_PAYLOAD = 1400
+MAX_WINDOW = 4096
+MAX_FILE_SIZE = 1 << 40
+MAX_NAME_LEN = 255
+
+
+class PktType(IntEnum):
+    OFFER = 1
+    ACCEPT = 2
+    DATA = 3
+    ACK = 4
+    FIN = 5
+    FIN_ACK = 6
+
+
+class TransferError(Exception):
+    """전송이 끝내 실패했을 때"""
+
+
+@dataclass
+class Packet:
+    type: PktType
+    sid: int
+    seq: int
+    payload: bytes
+
+
+# ---------------------------------------------------------------- 패킷 만들기 / 읽기
+
+def encode(ptype: PktType, sid: int, seq: int, payload: bytes = b"") -> bytes:
+    crc = zlib.crc32(HEADER.pack(MAGIC, ptype, sid, seq, 0) + payload)
+    return HEADER.pack(MAGIC, ptype, sid, seq, crc) + payload
+
+
+def decode(raw: bytes) -> Packet | None:
+    """올바른 패킷이면 Packet, 아니면 None.
+
+    TCP 위의 프로토콜과 달리 여기서는 '이상한 패킷이 오는 것'이 정상입니다 (손상, 다른 프로그램, 공격).
+    그래서 예외를 던지지 않고 조용히 버립니다.
+    """
+    if len(raw) < HEADER_SIZE:
+        return None
+    magic, raw_type, sid, seq, crc = HEADER.unpack_from(raw)
+    if magic != MAGIC:
+        return None
+    payload = raw[HEADER_SIZE:]
+    if zlib.crc32(HEADER.pack(magic, raw_type, sid, seq, 0) + payload) != crc:
+        return None
+    try:
+        ptype = PktType(raw_type)
+    except ValueError:
+        return None
+    return Packet(ptype, sid, seq, payload)
+
+
+# OFFER 페이로드: [파일 크기 u64][SHA-256 32바이트][윈도우 크기 u16][조각 크기 u16][파일 이름 UTF-8]
+_OFFER = struct.Struct("!Q32sHH")
+
+
+def encode_offer(size: int, digest: bytes, window: int, psize: int, name: str) -> bytes:
+    return _OFFER.pack(size, digest, window, psize) + name.encode("utf-8")
+
+
+def safe_filename(name: str) -> str:
+    """상대가 준 이름에서 경로를 제거합니다 ('../../x' 같은 공격 방지)."""
+    safe = os.path.basename(name.replace("\\", "/"))
+    if safe in ("", ".", "..") or safe.endswith(".part"):
+        raise ValueError("잘못된 파일 이름")
+    return safe
+
+
+def decode_offer(payload: bytes) -> tuple[int, bytes, int, int, str]:
+    """OFFER 페이로드를 읽고 값 범위를 검사합니다. 이상하면 ValueError."""
+    if len(payload) <= _OFFER.size:
+        raise ValueError("OFFER가 너무 짧음")
+    size, digest, window, psize = _OFFER.unpack_from(payload)
+    name_bytes = payload[_OFFER.size:]
+    if not (1 <= window <= MAX_WINDOW and 1 <= psize <= MAX_PAYLOAD
+            and size <= MAX_FILE_SIZE and len(name_bytes) <= MAX_NAME_LEN):
+        raise ValueError("OFFER 값이 범위를 벗어남")
+    return size, digest, window, psize, safe_filename(name_bytes.decode("utf-8"))
+
+
+def file_sha256(path: str) -> bytes:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1024 * 1024):
+            h.update(block)
+    return h.digest()
+
+
+# ---------------------------------------------------------------- 소켓 도우미
+
+def make_udp_socket(host: str = "0.0.0.0", port: int = 0) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((host, port))
+    if os.name == "nt":
+        # Windows 전용 함정: 닫힌 포트로 UDP를 보내면 돌아온 ICMP 오류 때문에 '다음 recvfrom'이
+        # ConnectionResetError 로 터집니다. 이 동작을 끕니다. (안 꺼져도 아래 코드가 따로 무시합니다)
+        try:
+            import ctypes
+            SIO_UDP_CONNRESET = 0x9800000C
+            returned = ctypes.c_ulong(0)
+            flag = ctypes.c_ulong(0)
+            ctypes.windll.ws2_32.WSAIoctl(
+                ctypes.c_size_t(sock.fileno()), SIO_UDP_CONNRESET,
+                ctypes.byref(flag), 4, None, 0, ctypes.byref(returned), None, None)
+        except Exception:
+            pass
+    return sock
+
+
+def _recv(sock, timeout: float):
+    """timeout 초 동안 기다려 패킷 하나를 받습니다. (바이트, 보낸 주소) 또는 None."""
+    sock.settimeout(timeout if timeout > 0 else 0)
+    try:
+        return sock.recvfrom(4096)
+    except (socket.timeout, TimeoutError, BlockingIOError):
+        return None
+    except ConnectionResetError:
+        time.sleep(0.001)  # 상대 포트가 아직 닫혀 있음. 조금 쉬고 다시 시도
+        return None
+
+
+def _wait_for(sock, sid: int, types: set, timeout: float) -> Packet | None:
+    """timeout 안에 (내 세션의, 원하는 종류의) 패킷이 오면 돌려줍니다."""
+    end = time.monotonic() + timeout
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return None
+        got = _recv(sock, remaining)
+        if got is None:
+            continue
+        pkt = decode(got[0])
+        if pkt and pkt.sid == sid and pkt.type in types:
+            return pkt
+
+
+# ---------------------------------------------------------------- RTT 측정 → 재전송 타이머(RTO)
+
+class RttEstimator:
+    """왕복 시간(RTT)을 재서 재전송 대기 시간(RTO)을 정합니다. (RFC 6298)
+
+    RTO가 너무 짧으면 멀쩡히 오고 있는 패킷을 또 보내 낭비하고,
+    너무 길면 손실을 늦게 알아채 느려집니다. 그래서 네트워크 상태에 맞춰 계속 조절합니다.
+
+        SRTT   = 평균 RTT (최근 값에 1/8 만큼만 반영)
+        RTTVAR = RTT의 흔들림 정도
+        RTO    = SRTT + 4 * RTTVAR     ← 평균보다 '흔들림의 4배' 만큼 여유를 둠
+    """
+
+    def __init__(self, min_rto: float, max_rto: float, initial: float = 0.5):
+        self.min_rto, self.max_rto = min_rto, max_rto
+        self.srtt: float | None = None
+        self.rttvar = 0.0
+        self.rto = initial
+
+    def sample(self, rtt: float) -> None:
+        if self.srtt is None:
+            self.srtt, self.rttvar = rtt, rtt / 2
+        else:
+            self.rttvar = 0.75 * self.rttvar + 0.25 * abs(self.srtt - rtt)
+            self.srtt = 0.875 * self.srtt + 0.125 * rtt
+        self.rto = min(max(self.srtt + 4 * self.rttvar, self.min_rto), self.max_rto)
+
+    def backoff(self) -> None:
+        """시간 초과가 나면 RTO를 두 배로 (지수 백오프). 혼잡한 망에 재전송을 더 퍼붓지 않으려고."""
+        self.rto = min(self.rto * 2, self.max_rto)
+
+
+@dataclass
+class SendStats:
+    bytes: int = 0
+    packets: int = 0            # 파일을 나눈 조각 수
+    data_sent: int = 0          # DATA를 실제로 내보낸 횟수 (재전송 포함)
+    retransmits: int = 0        # 그중 재전송
+    timeouts: int = 0           # 시간 초과 발생 횟수
+    handshake_attempts: int = 0
+    elapsed: float = 0.0
+    window: int = 0
+    psize: int = 0
+    srtt: float | None = None
+    rto: float = 0.0
+    max_cwnd: float = 0.0
+
+    @property
+    def goodput_mbs(self) -> float:
+        """실제로 상대에게 전달된 '파일 내용' 기준 속도 (MB/s)"""
+        return self.bytes / self.elapsed / 1_000_000 if self.elapsed > 0 else 0.0
+
+    @property
+    def retransmit_pct(self) -> float:
+        return self.retransmits * 100 / max(self.packets, 1)
+
+
+@dataclass
+class _InFlight:
+    seq: int
+    pkt: bytes
+    sent_at: float
+    deadline: float
+    retries: int = 0
+
+
+# ---------------------------------------------------------------- 보내는 쪽
+
+def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
+              psize: int = DEFAULT_PAYLOAD, min_rto: float = 0.05, max_rto: float = 2.0,
+              handshake_tries: int = 8, handshake_wait: float = 0.5, fin_tries: int = 10,
+              max_retries: int = 30, progress=None):
+    """파일을 addr 로 보냅니다. 반환: (성공 여부, 메시지, SendStats)
+
+    window: 슬라이딩 윈도우 크기 = 'ACK 없이 한꺼번에 날려 둘 수 있는 패킷 수'.
+            1이면 Stop-and-Wait(하나 보내고 ACK 올 때까지 멈춤).
+    cc:     True면 혼잡 제어. 윈도우를 1에서 시작해 손실 없으면 키우고, 손실이 나면 줄입니다.
+    """
+    if not 1 <= window <= MAX_WINDOW:
+        raise ValueError("window 범위 오류")
+    if not 1 <= psize <= MAX_PAYLOAD:
+        raise ValueError("psize 범위 오류")
+    size = os.path.getsize(path)
+    digest = file_sha256(path)
+    total = math.ceil(size / psize)
+    sid = random.getrandbits(32) or 1
+    st = SendStats(bytes=size, packets=total, window=window, psize=psize)
+    rtt = RttEstimator(min_rto, max_rto)
+    start = time.monotonic()
+
+    # 1) 핸드셰이크: OFFER → ACCEPT. 둘 중 어느 쪽이 사라져도 OFFER를 다시 보내면 됩니다.
+    offer = encode(PktType.OFFER, sid, 0,
+                   encode_offer(size, digest, window, psize, os.path.basename(path)))
+    wait = handshake_wait
+    for attempt in range(handshake_tries):
+        t0 = time.monotonic()
+        sock.sendto(offer, addr)
+        if _wait_for(sock, sid, {PktType.ACCEPT}, wait):
+            if attempt == 0:
+                rtt.sample(time.monotonic() - t0)  # 재전송 없이 성공한 첫 왕복으로 RTT 초기값을 잡는다
+            st.handshake_attempts = attempt + 1
+            break
+        wait = min(wait * 2, 3.0)
+    else:
+        raise TransferError(f"상대가 응답하지 않습니다 (OFFER를 {handshake_tries}번 보냈음). "
+                            "주소와 포트, 수신 프로그램이 켜져 있는지 확인하세요.")
+
+    # 2) 데이터: 슬라이딩 윈도우 (Selective Repeat)
+    #
+    #   seq:   0 1 2 3 4 5 6 7 8 9 ...
+    #          [확인됨][  윈도우(W)  ]
+    #          ^base   ^base+W 까지만 보낼 수 있음
+    #   base = 아직 ACK를 못 받은 가장 작은 번호. ACK가 오면 창이 오른쪽으로 '미끄러집니다'.
+    #   조각마다 자기 타이머를 가지고, 시간 초과된 조각'만' 다시 보냅니다.
+    cwnd = 1.0 if cc else float(window)
+    ssthresh = float(window)
+    st.max_cwnd = cwnd
+    inflight: dict[int, _InFlight] = {}   # 보냈지만 아직 ACK 못 받은 조각들
+    next_seq = 0
+    acked_total = 0
+    first_chunk = True
+
+    def on_ack(raw: bytes) -> None:
+        nonlocal cwnd, ssthresh, acked_total
+        pkt = decode(raw)
+        if not pkt or pkt.sid != sid or pkt.type != PktType.ACK or len(pkt.payload) != 4:
+            return
+        cum = struct.unpack("!I", pkt.payload)[0]
+        newly = 0
+        p = inflight.pop(pkt.seq, None)
+        if p is not None:
+            newly += 1
+            if p.retries == 0:
+                # Karn 알고리즘: 재전송한 조각의 ACK는 '원래 것'의 답인지 '재전송한 것'의 답인지 몰라서
+                # RTT 측정에 쓰지 않습니다.
+                rtt.sample(time.monotonic() - p.sent_at)
+        # 누적 확인: ACK 하나가 사라져도 뒤따라오는 ACK의 cum이 "거기까지는 다 받았다"고 알려 줍니다.
+        if cum:
+            for s in [s for s in inflight if s < cum]:
+                del inflight[s]
+                newly += 1
+        if newly:
+            acked_total += newly
+            if progress:
+                progress(min(acked_total * psize, size))
+            if cc:
+                for _ in range(newly):
+                    # slow start: ACK 하나마다 +1 (한 왕복에 두 배).  혼잡 회피: 한 왕복에 +1.
+                    cwnd += 1.0 if cwnd < ssthresh else 1.0 / cwnd
+                cwnd = min(cwnd, float(window))
+                st.max_cwnd = max(st.max_cwnd, cwnd)
+
+    with open(path, "rb") as f:
+        while next_seq < total or inflight:
+            base = min(inflight) if inflight else next_seq
+            eff = max(1, min(window, int(cwnd))) if cc else window
+
+            # 창에 빈자리가 있는 만큼 새 조각을 보냅니다.
+            now = time.monotonic()
+            while next_seq < total and next_seq < base + eff:
+                chunk = f.read(psize)
+                pkt = encode(PktType.DATA, sid, next_seq, chunk)
+                inflight[next_seq] = _InFlight(next_seq, pkt, now, now + rtt.rto)
+                sock.sendto(pkt, addr)
+                st.data_sent += 1
+                next_seq += 1
+            if not inflight:
+                break
+
+            # ACK를 기다립니다. 가장 급한 재전송 타이머가 울릴 때까지만.
+            wait = min(p.deadline for p in inflight.values()) - time.monotonic()
+            got = _recv(sock, max(wait, 0.0005)) if wait > 0 else None
+            if got is not None:
+                on_ack(got[0])
+                for _ in range(256):          # 쌓여 있는 ACK는 한꺼번에 처리
+                    more = _recv(sock, 0)
+                    if more is None:
+                        break
+                    on_ack(more[0])
+
+            # 시간 초과된 조각 재전송
+            now = time.monotonic()
+            expired = sorted((p for p in inflight.values() if p.deadline <= now),
+                             key=lambda p: p.seq)
+            if expired:
+                st.timeouts += 1
+                rtt.backoff()
+                if cc:
+                    # 손실 = 혼잡의 신호. 창을 절반으로 줄이고(AIMD의 'MD') 거기서부터 천천히 다시 늘립니다.
+                    ssthresh = max(cwnd / 2, 2.0)
+                    cwnd = ssthresh
+                budget = max(1, int(cwnd)) if cc else len(expired)
+                for i, p in enumerate(expired):
+                    p.deadline = now + rtt.rto
+                    if i >= budget:
+                        continue          # 혼잡 제어 중에는 가장 오래된 것부터 창 크기만큼만 다시 보냄
+                    p.retries += 1
+                    if p.retries > max_retries:
+                        raise TransferError(f"{p.seq}번 조각을 {max_retries}번 다시 보냈지만 "
+                                            "확인을 받지 못했습니다. 연결이 끊긴 것 같습니다.")
+                    p.sent_at = now
+                    sock.sendto(p.pkt, addr)
+                    st.data_sent += 1
+                    st.retransmits += 1
+
+    # 3) 종료: FIN → FIN_ACK
+    #    FIN_ACK가 사라지면? 보내는 쪽은 "받았는지" 영영 알 수 없습니다. (Two Generals 문제)
+    #    그래서 FIN을 다시 보내고, 받는 쪽은 끝난 뒤에도 잠시 남아 FIN에 계속 답해 줍니다.
+    fin = encode(PktType.FIN, sid, total)
+    wait = max(rtt.rto * 2, 0.2)
+    reply = None
+    for _ in range(fin_tries):
+        sock.sendto(fin, addr)
+        reply = _wait_for(sock, sid, {PktType.FIN_ACK}, wait)
+        if reply:
+            break
+        wait = min(wait * 2, 3.0)
+    st.elapsed = time.monotonic() - start
+    st.srtt, st.rto = rtt.srtt, rtt.rto
+    if reply is None:
+        return False, ("완료 확인(FIN_ACK)을 받지 못했습니다. 파일은 도착했을 수도 있지만 "
+                       "확인할 수 없습니다."), st
+    ok = bool(reply.payload[:1] == b"\x01")
+    return ok, reply.payload[1:].decode("utf-8", "replace"), st
+
+
+# ---------------------------------------------------------------- 받는 쪽
+
+def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
+              idle_timeout: float = 10.0, linger: float = 1.5, log=None):
+    """전송 하나를 받습니다. 반환: (파일 이름, 성공 여부, 메시지), OFFER가 안 오면 None.
+
+    한 번에 한 전송만 받습니다. (여러 명을 동시에 받으려면 sid별로 상태를 따로 둬야 합니다.)
+    """
+    log = log or (lambda msg: None)
+    os.makedirs(out_dir, exist_ok=True)
+    end = None if offer_timeout is None else time.monotonic() + offer_timeout
+
+    # 1) OFFER 기다리기. 이상한 패킷은 무시하고 계속 기다림.
+    while True:
+        if end is not None and time.monotonic() >= end:
+            return None
+        got = _recv(sock, 0.5)       # 0.5초마다 깨어남 → Ctrl+C가 먹힘
+        if got is None:
+            continue
+        pkt = decode(got[0])
+        if pkt is None or pkt.type != PktType.OFFER:
+            continue
+        try:
+            size, digest, window, psize, name = decode_offer(pkt.payload)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        peer = got[1]
+        break
+
+    sid = pkt.sid
+    total = math.ceil(size / psize)
+    final = os.path.join(out_dir, name)
+    part = final + ".part"
+    log(f"[{peer[0]}:{peer[1]}] '{name}' {size:,}바이트 수신 시작 (조각 {total:,}개, 윈도우 {window})")
+    sock.sendto(encode(PktType.ACCEPT, sid, 0), peer)
+
+    def expected_len(seq: int) -> int:
+        return psize if seq < total - 1 else size - (total - 1) * psize
+
+    rcv_base = 0                 # 0 ~ rcv_base-1 번은 전부 받아서 파일에 썼음
+    buffer: dict[int, bytes] = {}  # 순서가 앞질러 도착한 조각을 임시로 보관 (재조립 버퍼)
+    h = hashlib.sha256()
+    last_seen = time.monotonic()
+    f = open(part, "wb")
+    try:
+        while True:
+            got = _recv(sock, 0.5)
+            if got is None:
+                if time.monotonic() - last_seen > idle_timeout:
+                    msg = f"{idle_timeout:.0f}초 동안 아무 패킷도 오지 않아 전송을 중단했습니다"
+                    log(f"[{peer[0]}:{peer[1]}] {msg}")
+                    return name, False, msg
+                continue
+            raw, src = got
+            pkt = decode(raw)
+            if pkt is None or src != peer or pkt.sid != sid:
+                continue
+            last_seen = time.monotonic()
+
+            if pkt.type == PktType.OFFER:
+                # ACCEPT가 사라져서 보내는 쪽이 OFFER를 다시 보낸 것. 같은 답을 또 해 준다.
+                sock.sendto(encode(PktType.ACCEPT, sid, 0), peer)
+            elif pkt.type == PktType.DATA:
+                seq = pkt.seq
+                if seq >= total or len(pkt.payload) != expected_len(seq):
+                    continue                       # 말이 안 되는 번호/길이는 버림
+                if seq >= rcv_base + window:
+                    continue                       # 내 창 밖 (보내는 쪽이 규칙을 어김)
+                if seq >= rcv_base and seq not in buffer:
+                    buffer[seq] = pkt.payload
+                while rcv_base in buffer:          # 이어지는 데까지 파일에 씀
+                    chunk = buffer.pop(rcv_base)
+                    f.write(chunk)
+                    h.update(chunk)
+                    rcv_base += 1
+                # 이미 받은 조각(seq < rcv_base)이 또 와도 ACK는 다시 보내 줘야 합니다.
+                # (ACK가 사라져서 보내는 쪽이 재전송한 것일 수 있으니까요)
+                sock.sendto(encode(PktType.ACK, sid, seq, struct.pack("!I", rcv_base)), peer)
+            elif pkt.type == PktType.FIN:
+                if rcv_base >= total:
+                    break
+                # 아직 다 못 받음: 무시. 보내는 쪽은 모든 ACK를 받은 뒤에만 FIN을 보내므로 보통 오지 않음.
+    finally:
+        f.close()
+
+    ok = h.digest() == digest and os.path.getsize(part) == size
+    if ok:
+        os.replace(part, final)
+        msg = f"저장 완료: {name}"
+    else:
+        os.remove(part)
+        msg = "SHA-256 불일치: 파일이 손상됨"
+    log(f"[{peer[0]}:{peer[1]}] {msg}")
+    fin_ack = encode(PktType.FIN_ACK, sid, total, bytes([1 if ok else 0]) + msg.encode("utf-8"))
+    sock.sendto(fin_ack, peer)
+
+    # 끝난 뒤에도 잠시 남아서, FIN_ACK가 사라져 FIN을 다시 보낸 송신자에게 답해 준다.
+    end_linger = time.monotonic() + linger
+    while time.monotonic() < end_linger:
+        got = _recv(sock, min(0.1, max(end_linger - time.monotonic(), 0.001)))
+        if got is None:
+            continue
+        pkt = decode(got[0])
+        if pkt and pkt.sid == sid and pkt.type == PktType.FIN and got[1] == peer:
+            sock.sendto(fin_ack, peer)
+    return name, ok, msg

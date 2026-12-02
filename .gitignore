@@ -2,6 +2,7 @@
 big.bin
 *.bin
 received/
+received_udp/
 downloads/
 *.part
 
