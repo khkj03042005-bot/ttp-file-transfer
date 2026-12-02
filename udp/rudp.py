@@ -39,6 +39,7 @@ import hmac
 import math
 import os
 import random
+import secrets
 import socket
 import struct
 import time
@@ -63,6 +64,8 @@ NONCE_PKT = 8     # 암호화한 패킷마다 앞에 붙는 nonce
 
 
 class PktType(IntEnum):
+    HELLO = 7        # S→  (전방 비밀성) "내 공개값 A 예요" + 난수 Ns. 태그(비밀번호 키)
+    HELLO_ACK = 8    # →C  (전방 비밀성) "내 공개값 B 예요" + 난수 Nr. 태그(비밀번호 키, Ns·A 포함)
     OFFER = 1
     ACCEPT = 2
     DATA = 3
@@ -215,6 +218,60 @@ def offer_enc_key(long_key: bytes, ns: bytes) -> bytes:
     return hmac.new(long_key, b"offer-enc" + ns, hashlib.sha256).digest()
 
 
+# ---------------------------------------------------------------- 전방 비밀성: Diffie-Hellman
+#
+# 지금까지의 세션 키는 '비밀번호 + 길에 보인 값(Ns, Nr, sid)'만으로 계산됩니다. 그래서 도청자가
+# 패킷을 전부 저장해 뒀다가 나중에 비밀번호를 알아내면 과거 전송을 전부 풀 수 있습니다 (forensics.py).
+#
+# Diffie-Hellman: 각자 비밀 숫자(a, b)를 만들고 '공개값'만 교환해도 같은 공유 비밀이 만들어집니다.
+#     송신자: A = g^a mod p 를 보냄          수신자: B = g^b mod p 를 보냄
+#     송신자: B^a = g^(ab)                   수신자: A^b = g^(ab)        ← 같은 값
+# 도청자는 A, B를 봐도 a, b를 알 수 없습니다 (이산로그 문제). 그리고 a, b는 전송이 끝나면 '버립니다'.
+# 비밀번호를 나중에 알아내도 이미 사라진 a, b는 복원할 수 없으니 공유 비밀도 알 수 없습니다.
+# 공개값은 비밀번호 키로 인증해서, 중간에서 A·B를 바꿔치기하는 중간자 공격을 막습니다.
+#
+# 그룹: RFC 3526 의 2048비트 'MODP 그룹 14'. p 와 (p-1)/2 가 모두 소수인 '안전 소수'입니다.
+DH_P = int(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A0879"
+    "8E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B"
+    "0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA4836"
+    "1C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804"
+    "F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6"
+    "955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF", 16)
+DH_G = 2
+DH_Q = (DH_P - 1) // 2          # g 가 만드는 부분군의 크기
+DH_BYTES = 256                  # 공개값을 보낼 때의 크기 (2048비트)
+
+
+def dh_generate() -> tuple[int, bytes]:
+    """임시 비밀 a 와 공개값 A 를 만듭니다. a 는 256비트면 충분합니다 (2048비트 그룹에서 ~128비트 보안)."""
+    a = secrets.randbits(256) | (1 << 255)
+    return a, pow(DH_G, a, DH_P).to_bytes(DH_BYTES, "big")
+
+
+def dh_shared(peer_public: bytes, a: int) -> int:
+    """상대의 공개값으로 공유 비밀을 계산합니다. 상대가 보낸 값은 믿지 않고 검사합니다.
+
+    1 이나 p-1 같은 값을 보내면 공유 비밀이 뻔해집니다. 올바른 값은 g 가 만드는 부분군의 원소
+    (y^q mod p == 1) 이므로 그것까지 확인합니다.
+    """
+    if len(peer_public) != DH_BYTES:
+        raise ValueError("DH 공개값의 크기가 잘못됨")
+    y = int.from_bytes(peer_public, "big")
+    if not 2 <= y <= DH_P - 2 or pow(y, DH_Q, DH_P) != 1:
+        raise ValueError("DH 공개값이 올바르지 않음")
+    return pow(y, a, DH_P)
+
+
+def fs_session_key(long_key: bytes, secret: int, ns: bytes, nr: bytes, a_pub: bytes, b_pub: bytes,
+                   sid: int) -> bytes:
+    """전방 비밀성 세션 키. DH 공유 비밀(secret)이 들어가는 것이 옛 공식과의 차이입니다.
+    비밀번호 키(long_key)도 섞는 이유: 공유 비밀만으로는 '누구와' 키를 만들었는지 알 수 없기 때문."""
+    material = (b"fs-session" + secret.to_bytes(DH_BYTES, "big") + ns + nr + a_pub + b_pub
+                + struct.pack("!I", sid))
+    return hmac.new(long_key, material, hashlib.sha256).digest()
+
+
 def file_sha256(path: str) -> bytes:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -351,7 +408,7 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
               psize: int = DEFAULT_PAYLOAD, min_rto: float = 0.05, max_rto: float = 2.0,
               handshake_tries: int = 8, handshake_wait: float = 0.5, fin_tries: int = 10,
               max_retries: int = 30, progress=None, password: str | None = None,
-              encrypt: bool = False):
+              encrypt: bool = False, fs: bool = False):
     """파일을 addr 로 보냅니다. 반환: (성공 여부, 메시지, SendStats)
 
     window: 슬라이딩 윈도우 크기 = 'ACK 없이 한꺼번에 날려 둘 수 있는 패킷 수'.
@@ -373,31 +430,70 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
     # 1) 핸드셰이크: OFFER → ACCEPT. 둘 중 어느 쪽이 사라져도 OFFER를 다시 보내면 됩니다.
     if encrypt and not password:
         raise ValueError("암호화에는 비밀번호가 필요합니다 (키를 비밀번호에서 만들기 때문)")
+    if fs and not encrypt:
+        raise ValueError("전방 비밀성은 암호화와 함께 써야 의미가 있습니다 (encrypt=True 필요)")
     long_key = derive_key(password) if password else None
     skey = ekey = None                           # 세션 키, 암호화 키 (비밀번호를 쓸 때만)
     ns = os.urandom(NONCE_LEN) if password else b""
     offer_body = encode_offer(size, digest, window, psize, os.path.basename(path))
-    if encrypt:
-        offer_body = _xor_stream(offer_enc_key(long_key, ns), b"O", offer_body)   # 파일 이름·크기·해시도 숨김
-    offer = encode(PktType.OFFER, sid, 0, ns + offer_body, key=long_key)
     wait = handshake_wait
-    for attempt in range(handshake_tries):
-        t0 = time.monotonic()
-        sock.sendto(offer, addr)
-        accept = _wait_for(sock, sid, {PktType.ACCEPT}, wait, key=long_key, extra=ns)
-        if accept and (not password or len(accept.payload) == NONCE_LEN):
-            if password:
-                skey = session_key(long_key, ns, accept.payload, sid)
-                ekey = enc_key(skey) if encrypt else None
-            if attempt == 0:
-                rtt.sample(time.monotonic() - t0)  # 재전송 없이 성공한 첫 왕복으로 RTT 초기값을 잡는다
-            st.handshake_attempts = attempt + 1
-            break
-        wait = min(wait * 2, 3.0)
+    fail_hint = " 비밀번호가 수신 쪽과 같은지도 확인하세요." if password else ""
+    if fs:
+        # 1-a) HELLO → HELLO_ACK: Diffie-Hellman 공개값 교환. 공개값은 비밀번호 키로 인증됩니다.
+        a, a_pub = dh_generate()
+        hello = encode(PktType.HELLO, sid, 0, ns + a_pub, key=long_key)
+        for attempt in range(handshake_tries):
+            t0 = time.monotonic()
+            sock.sendto(hello, addr)
+            reply = _wait_for(sock, sid, {PktType.HELLO_ACK}, wait, key=long_key, extra=ns + a_pub)
+            if reply and len(reply.payload) == NONCE_LEN + DH_BYTES:
+                nr, b_pub = reply.payload[:NONCE_LEN], reply.payload[NONCE_LEN:]
+                try:
+                    secret = dh_shared(b_pub, a)
+                except ValueError as e:
+                    raise TransferError(f"상대의 DH 공개값을 믿을 수 없습니다: {e}") from None
+                skey = fs_session_key(long_key, secret, ns, nr, a_pub, b_pub, sid)
+                ekey = enc_key(skey)
+                if attempt == 0:
+                    rtt.sample(time.monotonic() - t0)
+                break
+            wait = min(wait * 2, 3.0)
+        else:
+            raise TransferError(f"상대가 응답하지 않습니다 (HELLO를 {handshake_tries}번 보냈음). "
+                                f"주소와 포트, 수신 프로그램이 켜져 있는지 확인하세요.{fail_hint}")
+        del a, secret          # 임시 비밀 값을 버립니다. 이후로는 비밀번호를 알아도 세션 키를 만들 수 없음
+        # 1-b) OFFER → ACCEPT: 이제 세션 키가 있으니 OFFER(파일 이름·크기·해시)도 암호화해서 보냅니다.
+        offer = encode(PktType.OFFER, sid, 0, offer_body, key=skey, enc=ekey)
+        wait = handshake_wait
+        for attempt in range(handshake_tries):
+            sock.sendto(offer, addr)
+            if _wait_for(sock, sid, {PktType.ACCEPT}, wait, key=skey, enc=ekey):
+                st.handshake_attempts = attempt + 1
+                break
+            wait = min(wait * 2, 3.0)
+        else:
+            raise TransferError(f"상대가 OFFER에 응답하지 않습니다 ({handshake_tries}번 보냈음)")
     else:
-        hint = " 비밀번호가 수신 쪽과 같은지도 확인하세요." if password else ""
-        raise TransferError(f"상대가 응답하지 않습니다 (OFFER를 {handshake_tries}번 보냈음). "
-                            f"주소와 포트, 수신 프로그램이 켜져 있는지 확인하세요.{hint}")
+        # 1) 핸드셰이크: OFFER → ACCEPT. 둘 중 어느 쪽이 사라져도 OFFER를 다시 보내면 됩니다.
+        if encrypt:
+            offer_body = _xor_stream(offer_enc_key(long_key, ns), b"O", offer_body)   # 파일 이름·크기·해시도 숨김
+        offer = encode(PktType.OFFER, sid, 0, ns + offer_body, key=long_key)
+        for attempt in range(handshake_tries):
+            t0 = time.monotonic()
+            sock.sendto(offer, addr)
+            accept = _wait_for(sock, sid, {PktType.ACCEPT}, wait, key=long_key, extra=ns)
+            if accept and (not password or len(accept.payload) == NONCE_LEN):
+                if password:
+                    skey = session_key(long_key, ns, accept.payload, sid)
+                    ekey = enc_key(skey) if encrypt else None
+                if attempt == 0:
+                    rtt.sample(time.monotonic() - t0)  # 재전송 없이 성공한 첫 왕복으로 RTT 초기값을 잡는다
+                st.handshake_attempts = attempt + 1
+                break
+            wait = min(wait * 2, 3.0)
+        else:
+            raise TransferError(f"상대가 응답하지 않습니다 (OFFER를 {handshake_tries}번 보냈음). "
+                                f"주소와 포트, 수신 프로그램이 켜져 있는지 확인하세요.{fail_hint}")
 
     # 2) 데이터: 슬라이딩 윈도우 (Selective Repeat)
     #
@@ -520,9 +616,59 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
 
 # ---------------------------------------------------------------- 받는 쪽
 
+def _fs_accept(sock, long_key: bytes, end: float | None, hello_wait: float = 10.0):
+    """전방 비밀성 핸드셰이크의 받는 쪽: HELLO → (DH 계산) → HELLO_ACK → 암호화된 OFFER 기다리기.
+
+    반환: (size, digest, window, psize, name, peer, sid, skey, ekey, accept 패킷). 시간 안에 안 오면 None.
+    """
+    while True:
+        if end is not None and time.monotonic() >= end:
+            return None
+        got = _recv(sock, 0.5)
+        if got is None:
+            continue
+        # 태그부터 확인합니다: 비밀번호를 모르는 사람은 여기서 걸러져서, 우리가 DH 계산(수 ms)을
+        # 하게 만들 수 없습니다 (계산을 시키는 방식의 서비스 방해 방지).
+        pkt = decode(got[0], long_key)
+        if pkt is None or pkt.type != PktType.HELLO or len(pkt.payload) != NONCE_LEN + DH_BYTES:
+            continue
+        ns, a_pub = pkt.payload[:NONCE_LEN], pkt.payload[NONCE_LEN:]
+        peer, sid = got[1], pkt.sid
+        b, b_pub = dh_generate()
+        try:
+            secret = dh_shared(a_pub, b)
+        except ValueError:
+            continue                              # 이상한 공개값은 무시
+        nr = os.urandom(NONCE_LEN)
+        skey = fs_session_key(long_key, secret, ns, nr, a_pub, b_pub, sid)
+        ekey = enc_key(skey)
+        del b, secret                             # 임시 비밀 값을 버림
+        hello_ack = encode(PktType.HELLO_ACK, sid, 0, nr + b_pub, key=long_key, extra=ns + a_pub)
+        sock.sendto(hello_ack, peer)
+
+        session_end = time.monotonic() + hello_wait
+        while time.monotonic() < session_end:
+            if end is not None and time.monotonic() >= end:
+                return None
+            got = _recv(sock, 0.5)
+            if got is None or got[1] != peer:
+                continue
+            offer = decode(got[0], skey, enc=ekey)           # 세션 키로 인증·암호화된 OFFER
+            if offer is not None and offer.type == PktType.OFFER and offer.sid == sid:
+                try:
+                    size, digest, window, psize, name = decode_offer(offer.payload)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                accept = encode(PktType.ACCEPT, sid, 0, key=skey, enc=ekey)
+                return size, digest, window, psize, name, peer, sid, skey, ekey, accept
+            again = decode(got[0], long_key)
+            if again is not None and again.type == PktType.HELLO and again.sid == sid:
+                sock.sendto(hello_ack, peer)       # HELLO_ACK 가 사라져서 HELLO 를 다시 보낸 것
+
+
 def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
               idle_timeout: float = 10.0, linger: float = 1.5, log=None,
-              password: str | None = None, encrypt: bool = False):
+              password: str | None = None, encrypt: bool = False, fs: bool = False):
     """전송 하나를 받습니다. 반환: (파일 이름, 성공 여부, 메시지), OFFER가 안 오면 None.
 
     한 번에 한 전송만 받습니다. (여러 명을 동시에 받으려면 sid별로 상태를 따로 둬야 합니다.)
@@ -531,40 +677,49 @@ def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
     os.makedirs(out_dir, exist_ok=True)
     if encrypt and not password:
         raise ValueError("암호화에는 비밀번호가 필요합니다")
+    if fs and not encrypt:
+        raise ValueError("전방 비밀성은 암호화와 함께 써야 의미가 있습니다 (encrypt=True 필요)")
     long_key = derive_key(password) if password else None
     end = None if offer_timeout is None else time.monotonic() + offer_timeout
 
-    # 1) OFFER 기다리기. 이상한 패킷은 무시하고 계속 기다림.
-    while True:
-        if end is not None and time.monotonic() >= end:
+    if fs:
+        # 1) HELLO(DH 공개값 교환) → 암호화된 OFFER
+        hs = _fs_accept(sock, long_key, end)
+        if hs is None:
             return None
-        got = _recv(sock, 0.5)       # 0.5초마다 깨어남 → Ctrl+C가 먹힘
-        if got is None:
-            continue
-        pkt = decode(got[0], long_key)      # 비밀번호를 모르는 송신자의 OFFER는 여기서 사라짐
-        if pkt is None or pkt.type != PktType.OFFER:
-            continue
-        ns = pkt.payload[:NONCE_LEN] if password else b""
-        offer_body = pkt.payload[len(ns):]
-        if encrypt:
-            offer_body = _xor_stream(offer_enc_key(long_key, ns), b"O", offer_body)
-        try:
-            size, digest, window, psize, name = decode_offer(offer_body)
-        except (ValueError, UnicodeDecodeError):
-            continue
-        peer = got[1]
-        break
+        size, digest, window, psize, name, peer, sid, skey, ekey, accept = hs
+    else:
+        # 1) OFFER 기다리기. 이상한 패킷은 무시하고 계속 기다림.
+        while True:
+            if end is not None and time.monotonic() >= end:
+                return None
+            got = _recv(sock, 0.5)       # 0.5초마다 깨어남 → Ctrl+C가 먹힘
+            if got is None:
+                continue
+            pkt = decode(got[0], long_key)      # 비밀번호를 모르는 송신자의 OFFER는 여기서 사라짐
+            if pkt is None or pkt.type != PktType.OFFER:
+                continue
+            ns = pkt.payload[:NONCE_LEN] if password else b""
+            offer_body = pkt.payload[len(ns):]
+            if encrypt:
+                offer_body = _xor_stream(offer_enc_key(long_key, ns), b"O", offer_body)
+            try:
+                size, digest, window, psize, name = decode_offer(offer_body)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            peer = got[1]
+            break
 
-    sid = pkt.sid
-    nr = os.urandom(NONCE_LEN) if password else b""
-    skey = session_key(long_key, ns, nr, sid) if password else None
-    ekey = enc_key(skey) if encrypt else None
-    accept = encode(PktType.ACCEPT, sid, 0, nr, key=long_key, extra=ns)
+        sid = pkt.sid
+        nr = os.urandom(NONCE_LEN) if password else b""
+        skey = session_key(long_key, ns, nr, sid) if password else None
+        ekey = enc_key(skey) if encrypt else None
+        accept = encode(PktType.ACCEPT, sid, 0, nr, key=long_key, extra=ns)
     total = math.ceil(size / psize)
     final = os.path.join(out_dir, name)
     part = final + ".part"
     log(f"[{peer[0]}:{peer[1]}] '{name}' {size:,}바이트 수신 시작 (조각 {total:,}개, 윈도우 {window}"
-        f"{', 인증됨' if password else ''}{', 암호화됨' if encrypt else ''})")
+        f"{', 인증됨' if password else ''}{', 암호화됨' if encrypt else ''}{', 전방 비밀성' if fs else ''})")
     sock.sendto(accept, peer)
 
     def expected_len(seq: int) -> int:
@@ -586,7 +741,8 @@ def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
                 continue
             raw, src = got
             # 비밀번호를 쓰면 OFFER는 장기 키(long_key)로, 나머지는 세션 키로 태그가 붙어 있음
-            is_offer = raw[2:3] == bytes([PktType.OFFER])
+            # 옛 방식: OFFER는 장기 키로, 나머지는 세션 키로. 전방 비밀성 방식: 전부 세션 키(OFFER도).
+            is_offer = raw[2:3] == bytes([PktType.OFFER]) and not fs
             pkt = decode(raw, long_key if is_offer else skey, enc=None if is_offer else ekey)
             if pkt is None or src != peer or pkt.sid != sid:
                 continue

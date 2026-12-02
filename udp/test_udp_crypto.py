@@ -48,13 +48,14 @@ def transfer_with_tap(src: str, out: str, **opts):
     password = opts.pop("password", None)
     encrypt = opts.pop("encrypt", False)
     r_enc = opts.pop("recv_encrypt", encrypt)
+    r_fs = opts.pop("recv_fs", opts.get("fs", False))      # fs 는 송신자에게도 그대로 전달됨
     log: list = []
     rs, ss = make_udp_socket("127.0.0.1", 0), make_udp_socket("127.0.0.1", 0)
     addr = rs.getsockname()
     res: dict = {}
     t = threading.Thread(target=lambda: res.update(
         r=serve_one(Tap(rs, log), out, offer_timeout=6, idle_timeout=3, linger=0.2,
-                    password=password, encrypt=r_enc)))
+                    password=password, encrypt=r_enc, fs=r_fs)))
     t.start()
     try:
         ok, msg, _ = send_file(Tap(ss, log), addr, src, password=password, encrypt=encrypt, **opts)
