@@ -1,0 +1,18 @@
+# 테스트로 만든 큰 파일과 전송 결과물 (수백 MB, 올릴 필요 없음)
+big.bin
+*.bin
+received/
+downloads/
+*.part
+
+# TLS 인증서와 비밀키: 각자 `python make_cert.py` 로 직접 만듭니다.
+# 비밀키(server.key)가 GitHub에 올라가면 누구나 이 서버인 척할 수 있으니 절대 올리지 마세요.
+server.key
+server.crt
+*.key
+*.crt
+*.pem
+
+# Python
+__pycache__/
+*.pyc
