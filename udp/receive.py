@@ -24,6 +24,9 @@ def main() -> None:
                              "(명령줄은 화면·기록에 남으니 환경변수 RUDP_PASSWORD 권장)")
     parser.add_argument("--encrypt", action="store_true",
                         help="내용을 암호화해서 받음 (비밀번호 필요, 송신 쪽도 --encrypt 여야 함)")
+    parser.add_argument("--fs", action="store_true",
+                        help="전방 비밀성: 전송마다 임시 키를 교환해서, 비밀번호가 나중에 유출돼도 "
+                             "옛 전송은 풀리지 않게 함 (--encrypt 필요, 송신 쪽도 --fs 여야 함)")
     sim = parser.add_argument_group("시뮬레이터 (이 프로그램이 보내는 ACK에 적용)")
     sim.add_argument("--loss", type=float, default=0.0, help="패킷 손실 확률 (0.05 = 5%%)")
     sim.add_argument("--delay-ms", type=float, default=0.0, help="편도 지연(밀리초)")
@@ -31,6 +34,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.encrypt and not args.password:
         parser.error("--encrypt 에는 비밀번호가 필요합니다 (--password 또는 환경변수 RUDP_PASSWORD)")
+    if args.fs and not args.encrypt:
+        parser.error("--fs 는 --encrypt 와 함께 써야 합니다 (암호화가 없으면 지킬 비밀이 없음)")
 
     sock = make_udp_socket(args.host, args.port)
     if args.loss or args.delay_ms or args.jitter_ms:
@@ -38,11 +43,12 @@ def main() -> None:
                               jitter=args.jitter_ms / 1000)
         print(f"[시뮬레이터] ACK에 손실 {args.loss:.0%}, 지연 {args.delay_ms}ms, 흔들림 {args.jitter_ms}ms 적용")
     print(f"RUDP 수신 대기 중: UDP {args.host}:{args.port} → '{args.out}' 폴더"
-          f"{' [비밀번호 인증' + (' + 암호화]' if args.encrypt else ']') if args.password else ' [인증 없음: 누구나 보낼 수 있음]'}"
+          f"{' [비밀번호 인증' + (' + 암호화' + (' + 전방 비밀성]' if args.fs else ']') if args.encrypt else ']') if args.password else ' [인증 없음: 누구나 보낼 수 있음]'}"
           " (종료: Ctrl+C)")
     try:
         while True:
-            serve_one(sock, args.out, log=print, password=args.password, encrypt=args.encrypt)
+            serve_one(sock, args.out, log=print, password=args.password, encrypt=args.encrypt,
+                      fs=args.fs)
     except KeyboardInterrupt:
         print("\n수신 프로그램을 종료합니다.")
 

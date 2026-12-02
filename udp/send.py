@@ -33,6 +33,8 @@ def main() -> int:
                         help="비밀번호 (환경변수 RUDP_PASSWORD 권장). 수신 쪽과 같아야 함")
     parser.add_argument("--encrypt", action="store_true",
                         help="내용을 암호화해서 보냄 (비밀번호 필요, 수신 쪽도 --encrypt 여야 함)")
+    parser.add_argument("--fs", action="store_true",
+                        help="전방 비밀성: 전송마다 임시 키를 교환 (--encrypt 필요, 수신 쪽도 --fs 여야 함)")
     sim = parser.add_argument_group("시뮬레이터 (이 프로그램이 보내는 패킷에 적용)")
     sim.add_argument("--loss", type=float, default=0.0, help="패킷 손실 확률 (0.05 = 5%%)")
     sim.add_argument("--delay-ms", type=float, default=0.0, help="편도 지연(밀리초)")
@@ -44,6 +46,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.encrypt and not args.password:
         parser.error("--encrypt 에는 비밀번호가 필요합니다 (--password 또는 환경변수 RUDP_PASSWORD)")
+    if args.fs and not args.encrypt:
+        parser.error("--fs 는 --encrypt 와 함께 써야 합니다 (암호화가 없으면 지킬 비밀이 없음)")
 
     sock = make_udp_socket("0.0.0.0", 0)
     impaired = any([args.loss, args.delay_ms, args.jitter_ms, args.dup, args.corrupt, args.rate])
@@ -63,12 +67,13 @@ def main() -> int:
 
     mode = ("Stop-and-Wait" if args.window == 1 else f"슬라이딩 윈도우 {args.window}") + \
            (" + 혼잡 제어" if args.cc else "") + (" + 비밀번호 인증" if args.password else "") + \
-           (" + 암호화" if args.encrypt else "")
+           (" + 암호화" if args.encrypt else "") + (" + 전방 비밀성" if args.fs else "")
     print(f"{args.file} ({size:,}바이트) → UDP {args.host}:{args.port}  [{mode}]")
     try:
         ok, message, st = send_file(sock, (args.host, args.port), args.file, window=args.window,
                                     cc=args.cc, psize=args.psize, progress=progress,
-                                    password=args.password, encrypt=args.encrypt)
+                                    password=args.password, encrypt=args.encrypt,
+                                    fs=args.fs)
     except TransferError as e:
         print(f"\n[오류] {e}")
         return 1
