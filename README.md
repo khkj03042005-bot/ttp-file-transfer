@@ -323,6 +323,12 @@ python client.py --list
 
 ---
 
+## 마무리: 회고
+
+무엇을 만들고 재 봤는지, 무엇이 예상과 달랐는지는 [RETROSPECTIVE.md](RETROSPECTIVE.md)에 정리했습니다.
+
+---
+
 ## 라이선스
 
 [MIT License](LICENSE) — 자유롭게 보고, 쓰고, 고쳐서 배포할 수 있습니다. 다만 학습용 코드라서 어떤 보증도 없습니다.
