@@ -8,6 +8,8 @@ TTP 서버: 파일을 받아 저장하고(업로드), 요청받은 파일을 보
   GET   → 다운로드: 클라이언트가 파일을 요청 → 서버가 send_file()
   LIST  → 목록:     클라이언트가 파일 목록을 요청 → 서버가 FILES로 답함
   RENAME / DELETE → 이름 변경 / 삭제 (서버를 --allow-modify 로 켰을 때만)
+  PART / FINISH   → 병렬 업로드: 연결마다 파일의 한 구간을 받고, 끝나면 전체를 검증
+  RGET            → 병렬 다운로드: 파일의 한 구간만 보내 줌
 
 --password 를 주면 모든 요청 전에 비밀번호를 증명해야 합니다 (CHALLENGE → AUTH).
 """
@@ -22,11 +24,100 @@ import threading
 import time
 
 from protocol import (
-    NONCE_SIZE, MsgType, ProtocolError, auth_response, decode_delete, decode_get,
-    decode_offer, decode_rename, encode_accept, encode_files, encode_offer,
-    encode_result, file_sha256, recv_msg, send_msg,
+    NONCE_SIZE, MsgType, ProtocolError, auth_response, decode_delete, decode_finish,
+    decode_get, decode_offer, decode_part, decode_rename, decode_rget, encode_accept,
+    encode_files, encode_offer, encode_result, file_sha256, recv_msg, send_msg,
 )
-from transfer import receive_file, resume_offset, safe_filename, send_file
+from transfer import receive_file, receive_range, resume_offset, safe_filename, send_file
+
+
+# ---------------------------------------------------------------- 병렬 전송 지원
+
+_digest_cache: dict = {}
+_digest_lock = threading.Lock()
+
+
+def cached_sha256(path: str) -> bytes:
+    """파일의 SHA-256. 병렬 다운로드는 연결마다 같은 파일의 해시를 물어보므로, 같은 파일을
+    (크기, 수정 시각이 그대로인 동안) 다시 계산하지 않도록 기억해 둡니다."""
+    st = os.stat(path)
+    key = (st.st_size, st.st_mtime_ns)
+    with _digest_lock:
+        hit = _digest_cache.get(path)
+        if hit and hit[0] == key:
+            return hit[1]
+    digest = file_sha256(path)
+    with _digest_lock:
+        _digest_cache[path] = (key, digest)
+    return digest
+
+
+class UploadSession:
+    """병렬 업로드 하나(= 같은 세션 ID로 들어온 연결들)의 상태"""
+
+    def __init__(self, size: int, digest: bytes, name: str, final_path: str):
+        self.size, self.digest, self.name = size, digest, name
+        self.final_path = final_path
+        self.part_path = final_path + ".part"
+        self.created = time.monotonic()
+        self._lock = threading.Lock()
+        self._done: list[tuple[int, int]] = []   # 끝까지 받은 구간들 [start, end)
+
+    def add(self, start: int, end: int) -> None:
+        with self._lock:
+            self._done.append((start, end))
+
+    def missing(self) -> int:
+        """아직 받지 못한 바이트 수. 받은 구간들이 겹쳐도 한 번만 센다."""
+        with self._lock:
+            covered, pos = 0, 0
+            for s, e in sorted(self._done):
+                s = max(s, pos)
+                if e > s:
+                    covered += e - s
+                    pos = e
+            return self.size - covered
+
+
+class UploadSessions:
+    """진행 중인 병렬 업로드를 세션 ID로 찾아 줍니다."""
+    MAX_SESSIONS = 32       # 세션을 무한정 만들어 메모리를 채우는 것을 막음
+    MAX_AGE = 3600          # 한 시간 넘게 끝나지 않은 세션은 버림
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._by_id: dict[bytes, UploadSession] = {}
+
+    def join(self, sid: bytes, size: int, digest: bytes, name: str, final_path: str) -> UploadSession:
+        with self._lock:
+            now = time.monotonic()
+            for k in [k for k, s in self._by_id.items() if now - s.created > self.MAX_AGE]:
+                del self._by_id[k]
+            sess = self._by_id.get(sid)
+            if sess is not None:
+                # 같은 세션 ID인데 파일 정보가 다르면 거짓말이거나 섞인 것 → 거부
+                if (sess.size, sess.digest, sess.name) != (size, digest, name):
+                    raise ProtocolError("같은 세션 ID로 다른 파일 정보가 옴")
+                return sess
+            if len(self._by_id) >= self.MAX_SESSIONS:
+                raise ProtocolError("진행 중인 병렬 업로드가 너무 많습니다")
+            if any(s.final_path == final_path for s in self._by_id.values()):
+                raise ProtocolError(f"'{name}' 은(는) 이미 다른 병렬 업로드가 진행 중입니다")
+            sess = UploadSession(size, digest, name, final_path)
+            open(sess.part_path, "wb").close()    # 새 세션이므로 .part 를 빈 파일로 시작
+            self._by_id[sid] = sess
+            return sess
+
+    def get(self, sid: bytes):
+        with self._lock:
+            return self._by_id.get(sid)
+
+    def remove(self, sid: bytes) -> None:
+        with self._lock:
+            self._by_id.pop(sid, None)
+
+
+SESSIONS = UploadSessions()
 
 
 def handle_upload(conn, peer, payload, out_dir):
@@ -61,11 +152,70 @@ def handle_download(conn, peer, payload, out_dir, compress=False):
         return
 
     # 파일 정보(크기, 해시)를 먼저 알려 준다. 업로드 때 쓰던 OFFER 형식을 그대로 재사용.
-    send_msg(conn, MsgType.OFFER, encode_offer(size, file_sha256(path), safe_name))
+    send_msg(conn, MsgType.OFFER, encode_offer(size, cached_sha256(path), safe_name))
     print(f"[{peer}] 다운로드 '{safe_name}' {size:,} 바이트 전송 시작 (offset={offset:,})")
     sent, _, wire = send_file(conn, path, offset, compress=compress)
     note = f", 실제 전송 {wire:,} 바이트 ({wire * 100 // max(sent, 1)}%)" if compress else ""
     print(f"[{peer}] 다운로드 전송 완료 (원본 {sent:,} 바이트{note})")
+
+
+def handle_range_download(conn, peer, payload, out_dir, compress=False):
+    """병렬 다운로드의 연결 하나: 파일의 [start, start+length) 구간만 보냅니다."""
+    start, length, name = decode_rget(payload)
+    safe_name = safe_filename(name)
+    path = os.path.join(out_dir, safe_name)
+    if not os.path.isfile(path):
+        print(f"[{peer}] 구간 요청 '{safe_name}': 파일 없음")
+        send_msg(conn, MsgType.ERROR, f"서버에 '{safe_name}' 파일이 없습니다".encode("utf-8"))
+        return
+    size = os.path.getsize(path)
+    if start > size or start + length > size:     # 요청받은 숫자를 믿지 않고 파일 범위 안인지 확인
+        print(f"[{peer}] 구간 요청 '{safe_name}': 범위 초과 ({start:,}+{length:,} > {size:,})")
+        send_msg(conn, MsgType.ERROR, "요청한 구간이 파일 크기를 벗어납니다".encode("utf-8"))
+        return
+    # 길이 0 요청은 '크기와 해시만 알려 달라'는 뜻이라 OFFER 뒤에 END만 갑니다.
+    send_msg(conn, MsgType.OFFER, encode_offer(size, cached_sha256(path), safe_name))
+    if length:
+        print(f"[{peer}] 구간 다운로드 '{safe_name}' {start:,} ~ {start + length:,} ({length:,} 바이트)")
+    send_file(conn, path, start, compress=compress, end=start + length)
+
+
+def handle_part(conn, peer, payload, out_dir):
+    """병렬 업로드의 연결 하나: 파일의 한 구간을 받아 .part 의 제자리에 씁니다."""
+    sid, size, digest, start, length, name = decode_part(payload)
+    safe_name = safe_filename(name)
+    final_path = os.path.join(out_dir, safe_name)
+    sess = SESSIONS.join(sid, size, digest, safe_name, final_path)
+    send_msg(conn, MsgType.ACCEPT, encode_accept(start))
+    print(f"[{peer}] 병렬 업로드 '{safe_name}' 구간 {start:,} ~ {start + length:,} 수신 시작")
+    receive_range(conn, sess.part_path, start, length)
+    sess.add(start, start + length)     # 끝까지 받은 구간만 '받았음'으로 기록 (끊기면 기록하지 않음)
+    send_msg(conn, MsgType.RESULT, encode_result(True, f"구간 {start:,} ~ {start + length:,} 수신 완료"))
+    print(f"[{peer}] 구간 {start:,} ~ {start + length:,} 수신 완료")
+
+
+def handle_finish(conn, peer, payload):
+    """모든 구간이 도착했는지, 합친 파일이 원본과 같은지 확인하고 이름을 확정합니다."""
+    sid = decode_finish(payload)
+    sess = SESSIONS.get(sid)
+    if sess is None:
+        send_msg(conn, MsgType.RESULT, encode_result(False, "알 수 없는 세션입니다 (이미 끝났거나 만료됨)"))
+        return
+    missing = sess.missing()
+    if missing:
+        # 세션은 남겨 둡니다: 클라이언트가 모자란 구간을 다시 보낼 수 있게
+        send_msg(conn, MsgType.RESULT, encode_result(False, f"아직 받지 못한 구간이 있습니다 ({missing:,} 바이트 부족)"))
+        print(f"[{peer}] FINISH 거부: {missing:,} 바이트 부족")
+        return
+    SESSIONS.remove(sid)
+    if os.path.getsize(sess.part_path) != sess.size or file_sha256(sess.part_path) != sess.digest:
+        os.remove(sess.part_path)
+        ok, message = False, "SHA-256 불일치 - 파일이 손상됨"
+    else:
+        os.replace(sess.part_path, sess.final_path)
+        ok, message = True, f"저장 완료: {sess.name}"
+    send_msg(conn, MsgType.RESULT, encode_result(ok, message))
+    print(f"[{peer}] 병렬 업로드 {'수신 완료 및 검증 성공' if ok else '실패: ' + message}")
 
 
 def handle_list(conn, peer, out_dir):
@@ -152,6 +302,12 @@ def handle_client(conn: socket.socket, addr, out_dir: str, compress: bool = Fals
                 handle_upload(conn, peer, payload, out_dir)
             elif msg_type == MsgType.GET:
                 handle_download(conn, peer, payload, out_dir, compress)
+            elif msg_type == MsgType.RGET:
+                handle_range_download(conn, peer, payload, out_dir, compress)
+            elif msg_type == MsgType.PART:
+                handle_part(conn, peer, payload, out_dir)
+            elif msg_type == MsgType.FINISH:
+                handle_finish(conn, peer, payload)
             elif msg_type == MsgType.LIST:
                 handle_list(conn, peer, out_dir)
             elif msg_type in (MsgType.RENAME, MsgType.DELETE):
@@ -165,7 +321,7 @@ def handle_client(conn: socket.socket, addr, out_dir: str, compress: bool = Fals
                 else:
                     handle_delete(conn, peer, payload, out_dir)
             else:
-                raise ProtocolError(f"요청(OFFER, GET, LIST, RENAME, DELETE)을 기대했는데 {msg_type.name}이(가) 옴")
+                raise ProtocolError(f"요청(OFFER, GET, LIST, RENAME, DELETE, PART, FINISH, RGET)을 기대했는데 {msg_type.name}이(가) 옴")
         except ProtocolError as e:
             print(f"[{peer}] 프로토콜 오류: {e}")
             try:

@@ -68,8 +68,10 @@ def inflate(payload: bytes) -> bytes:
 
 
 def send_file(sock, path: str, offset: int = 0, progress=None,
-              corrupt: bool = False, compress: bool = False):
-    """path 파일의 offset 위치부터 끝까지 DATA로 보내고 END를 보냅니다.
+              corrupt: bool = False, compress: bool = False, end: int | None = None):
+    """path 파일의 offset 위치부터 끝(end가 있으면 end 위치 전)까지 DATA로 보내고 END를 보냅니다.
+
+    end: 병렬 전송에서 '내 구간'만 보낼 때 씁니다. 없으면 파일 끝까지.
 
     progress(done): 조각을 보낼 때마다 호출 (done = 파일 기준 현재까지 보낸 위치)
     corrupt: 실험용. 첫 조각의 한 바이트를 일부러 망가뜨립니다.
@@ -84,7 +86,11 @@ def send_file(sock, path: str, offset: int = 0, progress=None,
     sent = msgs = wire = 0
     with open(path, "rb") as f:
         f.seek(offset)
-        while chunk := f.read(CHUNK_SIZE):
+        while True:
+            want = CHUNK_SIZE if end is None else min(CHUNK_SIZE, end - offset - sent)
+            chunk = f.read(want) if want > 0 else b""
+            if not chunk:
+                break
             if corrupt and msgs == 0:
                 chunk = bytes([chunk[0] ^ 0xFF]) + chunk[1:]
             msg_type, payload = MsgType.DATA, chunk
@@ -100,6 +106,40 @@ def send_file(sock, path: str, offset: int = 0, progress=None,
                 progress(offset + sent)
     send_msg(sock, MsgType.END)
     return sent, msgs, wire
+
+
+def receive_range(sock, part_path: str, start: int, length: int, progress=None) -> int:
+    """파일의 [start, start+length) 구간을 END까지 받아, part_path 의 '그 위치'에 씁니다. (병렬 전송용)
+
+    receive_file 은 파일 끝에 이어 붙이지만, 여러 연결이 서로 다른 구간을 동시에 쓰므로
+    여기서는 seek 으로 자기 위치로 가서 씁니다. 같은 파일을 연결마다 따로 열기 때문에
+    파일 위치(seek 값)가 서로 간섭하지 않습니다.
+    구간 검증(전체 해시)은 모든 구간이 끝난 뒤 한 번만 하므로 여기서는 길이만 확인합니다.
+    반환: 받은 바이트 수. 길이가 맞지 않으면 ProtocolError.
+    """
+    received = 0
+    with open(part_path, "r+b") as f:
+        f.seek(start)
+        while True:
+            msg_type, payload = recv_msg(sock)
+            if msg_type in (MsgType.DATA, MsgType.DATA_Z):
+                if msg_type == MsgType.DATA_Z:
+                    payload = inflate(payload)
+                if received + len(payload) > length:
+                    raise ProtocolError("선언한 구간보다 많은 데이터가 옴")
+                f.write(payload)
+                received += len(payload)
+                if progress:
+                    progress(len(payload))
+            elif msg_type == MsgType.END:
+                break
+            elif msg_type == MsgType.ERROR:
+                raise ProtocolError(f"상대가 오류를 보냄: {payload.decode('utf-8', 'replace')}")
+            else:
+                raise ProtocolError(f"예상치 못한 메시지: {msg_type.name}")
+    if received != length:
+        raise ProtocolError(f"구간 크기 불일치: {received} != {length}")
+    return received
 
 
 def receive_file(sock, final_path: str, size: int, digest: bytes,
