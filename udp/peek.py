@@ -19,7 +19,8 @@ from rudp import HEADER_SIZE, PktType
 
 def preview(data: bytes, n: int) -> str:
     body = data[HEADER_SIZE:HEADER_SIZE + n]
-    return "".join(chr(b) if 32 <= b < 127 else "." for b in body)
+    text = body.decode("utf-8", "replace")      # 한글도 읽히게 (암호문은 어차피 알아볼 수 없는 글자가 됨)
+    return "".join(c if c.isprintable() and c != "�" else "." for c in text)
 
 
 def main() -> None:
@@ -34,6 +35,7 @@ def main() -> None:
     front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)    # 송신자 쪽
     front.bind(("127.0.0.1", args.listen))
     back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)     # 수신자 쪽
+    back.bind(("127.0.0.1", 0))        # 아무 빈 포트에 묶어 둠 (Windows는 묶지 않고 recvfrom 하면 오류)
     target = (args.target_host, args.target)
     sender: list = [None]
     shown: dict = {}
