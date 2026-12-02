@@ -58,7 +58,8 @@ MAX_WINDOW = 4096
 MAX_FILE_SIZE = 1 << 40
 MAX_NAME_LEN = 255
 TAG_LEN = 16      # HMAC-SHA256을 앞 16바이트(128비트)로 줄여서 패킷마다 붙임
-NONCE_LEN = 16
+NONCE_LEN = 16    # 핸드셰이크 난수 (Ns, Nr)
+NONCE_PKT = 8     # 암호화한 패킷마다 앞에 붙는 nonce
 
 
 class PktType(IntEnum):
@@ -88,15 +89,36 @@ def _tag(key: bytes, extra: bytes, body: bytes) -> bytes:
     return hmac.new(key, extra + body, hashlib.sha256).digest()[:TAG_LEN]
 
 
+def _direction(ptype: PktType) -> bytes:
+    """어느 쪽이 보낸 패킷인지. 같은 키로 양방향이 같은 키스트림을 쓰는 사고를 막으려고 키스트림에 섞습니다."""
+    return b"S" if ptype in (PktType.OFFER, PktType.DATA, PktType.FIN) else b"R"
+
+
+def _xor_stream(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    """키와 nonce로 data 길이만큼 '무작위처럼 보이는 바이트(키스트림)'를 만들어 XOR 합니다.
+    같은 함수로 암호화도 복호화도 됩니다 (a XOR k XOR k = a)."""
+    keystream = hashlib.shake_256(key + nonce).digest(len(data))
+    n = len(data)
+    return (int.from_bytes(data, "big") ^ int.from_bytes(keystream, "big")).to_bytes(n, "big")
+
+
 def encode(ptype: PktType, sid: int, seq: int, payload: bytes = b"",
-           key: bytes | None = None, extra: bytes = b"") -> bytes:
-    """key가 있으면 맨 끝에 HMAC 태그(16바이트)를 붙입니다. extra는 태그 계산에만 섞는 값(전송되지 않음)."""
+           key: bytes | None = None, extra: bytes = b"", enc: bytes | None = None) -> bytes:
+    """key가 있으면 맨 끝에 HMAC 태그(16바이트)를 붙입니다. extra는 태그 계산에만 섞는 값(전송되지 않음).
+
+    enc(암호화 키)가 있으면 페이로드를 암호화합니다. 순서는 '암호화 → 그 결과에 태그' (Encrypt-then-MAC):
+    받는 쪽이 복호화하기 전에 태그부터 확인하므로, 위조된 데이터는 복호화 단계까지 오지도 못합니다.
+    """
+    if enc:
+        nonce = os.urandom(NONCE_PKT)       # 패킷마다 새로 뽑는 값: 같은 키스트림을 두 번 쓰지 않으려고
+        payload = nonce + _xor_stream(enc, _direction(ptype) + nonce, payload)
     crc = zlib.crc32(HEADER.pack(MAGIC, ptype, sid, seq, 0) + payload)
     raw = HEADER.pack(MAGIC, ptype, sid, seq, crc) + payload
     return raw + _tag(key, extra, raw) if key else raw
 
 
-def decode(raw: bytes, key: bytes | None = None, extra: bytes = b"") -> Packet | None:
+def decode(raw: bytes, key: bytes | None = None, extra: bytes = b"",
+           enc: bytes | None = None) -> Packet | None:
     """올바른 패킷이면 Packet, 아니면 None.
 
     TCP 위의 프로토콜과 달리 여기서는 '이상한 패킷이 오는 것'이 정상입니다 (손상, 다른 프로그램, 공격).
@@ -123,6 +145,11 @@ def decode(raw: bytes, key: bytes | None = None, extra: bytes = b"") -> Packet |
         ptype = PktType(raw_type)
     except ValueError:
         return None
+    if enc:
+        if len(payload) < NONCE_PKT:
+            return None
+        nonce, body = payload[:NONCE_PKT], payload[NONCE_PKT:]
+        payload = _xor_stream(enc, _direction(ptype) + nonce, body)
     return Packet(ptype, sid, seq, payload)
 
 
@@ -178,6 +205,16 @@ def session_key(long_key: bytes, ns: bytes, nr: bytes, sid: int) -> bytes:
     return hmac.new(long_key, b"session" + ns + nr + struct.pack("!I", sid), hashlib.sha256).digest()
 
 
+def enc_key(skey: bytes) -> bytes:
+    """암호화용 키. 인증용 키(Ks)와 '다른 키'를 쓰는 것이 원칙이라 한 번 더 파생합니다(키 분리)."""
+    return hmac.new(skey, b"encrypt", hashlib.sha256).digest()
+
+
+def offer_enc_key(long_key: bytes, ns: bytes) -> bytes:
+    """OFFER 본문(파일 이름·크기·해시)을 가리는 키. 아직 세션 키가 없는 시점이라 장기 키와 Ns로 만듭니다."""
+    return hmac.new(long_key, b"offer-enc" + ns, hashlib.sha256).digest()
+
+
 def file_sha256(path: str) -> bytes:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -190,6 +227,13 @@ def file_sha256(path: str) -> bytes:
 
 def make_udp_socket(host: str = "0.0.0.0", port: int = 0) -> socket.socket:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # 수신 버퍼를 키웁니다. 기본값(Windows는 약 64KB)이면 윈도우만큼 한꺼번에 도착한 패킷이 넘쳐서,
+    # 네트워크가 멀쩡해도 운영체제가 패킷을 버립니다. (UDP에는 흐름 제어가 없어서 생기는 일)
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, 4 * 1024 * 1024)
+        except OSError:
+            pass
     sock.bind((host, port))
     if os.name == "nt":
         # Windows 전용 함정: 닫힌 포트로 UDP를 보내면 돌아온 ICMP 오류 때문에 '다음 recvfrom'이
@@ -220,7 +264,7 @@ def _recv(sock, timeout: float):
 
 
 def _wait_for(sock, sid: int, types: set, timeout: float, key: bytes | None = None,
-              extra: bytes = b"") -> Packet | None:
+              extra: bytes = b"", enc: bytes | None = None) -> Packet | None:
     """timeout 안에 (내 세션의, 원하는 종류의) 패킷이 오면 돌려줍니다."""
     end = time.monotonic() + timeout
     while True:
@@ -230,7 +274,7 @@ def _wait_for(sock, sid: int, types: set, timeout: float, key: bytes | None = No
         got = _recv(sock, remaining)
         if got is None:
             continue
-        pkt = decode(got[0], key, extra)
+        pkt = decode(got[0], key, extra, enc)
         if pkt and pkt.sid == sid and pkt.type in types:
             return pkt
 
@@ -306,7 +350,8 @@ class _InFlight:
 def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
               psize: int = DEFAULT_PAYLOAD, min_rto: float = 0.05, max_rto: float = 2.0,
               handshake_tries: int = 8, handshake_wait: float = 0.5, fin_tries: int = 10,
-              max_retries: int = 30, progress=None, password: str | None = None):
+              max_retries: int = 30, progress=None, password: str | None = None,
+              encrypt: bool = False):
     """파일을 addr 로 보냅니다. 반환: (성공 여부, 메시지, SendStats)
 
     window: 슬라이딩 윈도우 크기 = 'ACK 없이 한꺼번에 날려 둘 수 있는 패킷 수'.
@@ -326,10 +371,14 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
     start = time.monotonic()
 
     # 1) 핸드셰이크: OFFER → ACCEPT. 둘 중 어느 쪽이 사라져도 OFFER를 다시 보내면 됩니다.
+    if encrypt and not password:
+        raise ValueError("암호화에는 비밀번호가 필요합니다 (키를 비밀번호에서 만들기 때문)")
     long_key = derive_key(password) if password else None
-    skey = None                                  # 세션 키 (비밀번호를 쓸 때만)
+    skey = ekey = None                           # 세션 키, 암호화 키 (비밀번호를 쓸 때만)
     ns = os.urandom(NONCE_LEN) if password else b""
     offer_body = encode_offer(size, digest, window, psize, os.path.basename(path))
+    if encrypt:
+        offer_body = _xor_stream(offer_enc_key(long_key, ns), b"O", offer_body)   # 파일 이름·크기·해시도 숨김
     offer = encode(PktType.OFFER, sid, 0, ns + offer_body, key=long_key)
     wait = handshake_wait
     for attempt in range(handshake_tries):
@@ -339,6 +388,7 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
         if accept and (not password or len(accept.payload) == NONCE_LEN):
             if password:
                 skey = session_key(long_key, ns, accept.payload, sid)
+                ekey = enc_key(skey) if encrypt else None
             if attempt == 0:
                 rtt.sample(time.monotonic() - t0)  # 재전송 없이 성공한 첫 왕복으로 RTT 초기값을 잡는다
             st.handshake_attempts = attempt + 1
@@ -366,7 +416,7 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
 
     def on_ack(raw: bytes) -> None:
         nonlocal cwnd, ssthresh, acked_total
-        pkt = decode(raw, skey)
+        pkt = decode(raw, skey, enc=ekey)
         if not pkt or pkt.sid != sid or pkt.type != PktType.ACK or len(pkt.payload) != 4:
             return
         cum = struct.unpack("!I", pkt.payload)[0]
@@ -403,7 +453,7 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
             now = time.monotonic()
             while next_seq < total and next_seq < base + eff:
                 chunk = f.read(psize)
-                pkt = encode(PktType.DATA, sid, next_seq, chunk, key=skey)
+                pkt = encode(PktType.DATA, sid, next_seq, chunk, key=skey, enc=ekey)
                 inflight[next_seq] = _InFlight(next_seq, pkt, now, now + rtt.rto)
                 sock.sendto(pkt, addr)
                 st.data_sent += 1
@@ -450,12 +500,12 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
     # 3) 종료: FIN → FIN_ACK
     #    FIN_ACK가 사라지면? 보내는 쪽은 "받았는지" 영영 알 수 없습니다. (Two Generals 문제)
     #    그래서 FIN을 다시 보내고, 받는 쪽은 끝난 뒤에도 잠시 남아 FIN에 계속 답해 줍니다.
-    fin = encode(PktType.FIN, sid, total, key=skey)
+    fin = encode(PktType.FIN, sid, total, key=skey, enc=ekey)
     wait = max(rtt.rto * 2, 0.2)
     reply = None
     for _ in range(fin_tries):
         sock.sendto(fin, addr)
-        reply = _wait_for(sock, sid, {PktType.FIN_ACK}, wait, key=skey)
+        reply = _wait_for(sock, sid, {PktType.FIN_ACK}, wait, key=skey, enc=ekey)
         if reply:
             break
         wait = min(wait * 2, 3.0)
@@ -472,13 +522,15 @@ def send_file(sock, addr, path: str, *, window: int = 32, cc: bool = False,
 
 def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
               idle_timeout: float = 10.0, linger: float = 1.5, log=None,
-              password: str | None = None):
+              password: str | None = None, encrypt: bool = False):
     """전송 하나를 받습니다. 반환: (파일 이름, 성공 여부, 메시지), OFFER가 안 오면 None.
 
     한 번에 한 전송만 받습니다. (여러 명을 동시에 받으려면 sid별로 상태를 따로 둬야 합니다.)
     """
     log = log or (lambda msg: None)
     os.makedirs(out_dir, exist_ok=True)
+    if encrypt and not password:
+        raise ValueError("암호화에는 비밀번호가 필요합니다")
     long_key = derive_key(password) if password else None
     end = None if offer_timeout is None else time.monotonic() + offer_timeout
 
@@ -493,8 +545,11 @@ def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
         if pkt is None or pkt.type != PktType.OFFER:
             continue
         ns = pkt.payload[:NONCE_LEN] if password else b""
+        offer_body = pkt.payload[len(ns):]
+        if encrypt:
+            offer_body = _xor_stream(offer_enc_key(long_key, ns), b"O", offer_body)
         try:
-            size, digest, window, psize, name = decode_offer(pkt.payload[len(ns):])
+            size, digest, window, psize, name = decode_offer(offer_body)
         except (ValueError, UnicodeDecodeError):
             continue
         peer = got[1]
@@ -503,12 +558,13 @@ def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
     sid = pkt.sid
     nr = os.urandom(NONCE_LEN) if password else b""
     skey = session_key(long_key, ns, nr, sid) if password else None
+    ekey = enc_key(skey) if encrypt else None
     accept = encode(PktType.ACCEPT, sid, 0, nr, key=long_key, extra=ns)
     total = math.ceil(size / psize)
     final = os.path.join(out_dir, name)
     part = final + ".part"
     log(f"[{peer[0]}:{peer[1]}] '{name}' {size:,}바이트 수신 시작 (조각 {total:,}개, 윈도우 {window}"
-        f"{', 인증됨' if password else ''})")
+        f"{', 인증됨' if password else ''}{', 암호화됨' if encrypt else ''})")
     sock.sendto(accept, peer)
 
     def expected_len(seq: int) -> int:
@@ -530,7 +586,8 @@ def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
                 continue
             raw, src = got
             # 비밀번호를 쓰면 OFFER는 장기 키(long_key)로, 나머지는 세션 키로 태그가 붙어 있음
-            pkt = decode(raw, long_key if raw[2:3] == bytes([PktType.OFFER]) else skey)
+            is_offer = raw[2:3] == bytes([PktType.OFFER])
+            pkt = decode(raw, long_key if is_offer else skey, enc=None if is_offer else ekey)
             if pkt is None or src != peer or pkt.sid != sid:
                 continue
             last_seen = time.monotonic()
@@ -553,7 +610,7 @@ def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
                     rcv_base += 1
                 # 이미 받은 조각(seq < rcv_base)이 또 와도 ACK는 다시 보내 줘야 합니다.
                 # (ACK가 사라져서 보내는 쪽이 재전송한 것일 수 있으니까요)
-                sock.sendto(encode(PktType.ACK, sid, seq, struct.pack("!I", rcv_base), key=skey), peer)
+                sock.sendto(encode(PktType.ACK, sid, seq, struct.pack("!I", rcv_base), key=skey, enc=ekey), peer)
             elif pkt.type == PktType.FIN:
                 if rcv_base >= total:
                     break
@@ -569,7 +626,7 @@ def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
         os.remove(part)
         msg = "SHA-256 불일치: 파일이 손상됨"
     log(f"[{peer[0]}:{peer[1]}] {msg}")
-    fin_ack = encode(PktType.FIN_ACK, sid, total, bytes([1 if ok else 0]) + msg.encode("utf-8"), key=skey)
+    fin_ack = encode(PktType.FIN_ACK, sid, total, bytes([1 if ok else 0]) + msg.encode("utf-8"), key=skey, enc=ekey)
     sock.sendto(fin_ack, peer)
 
     # 끝난 뒤에도 잠시 남아서, FIN_ACK가 사라져 FIN을 다시 보낸 송신자에게 답해 준다.
@@ -578,7 +635,7 @@ def serve_one(sock, out_dir: str, *, offer_timeout: float | None = None,
         got = _recv(sock, min(0.1, max(end_linger - time.monotonic(), 0.001)))
         if got is None:
             continue
-        pkt = decode(got[0], skey)
+        pkt = decode(got[0], skey, enc=ekey)
         if pkt and pkt.sid == sid and pkt.type == PktType.FIN and got[1] == peer:
             sock.sendto(fin_ack, peer)
     return name, ok, msg
