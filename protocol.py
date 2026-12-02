@@ -47,6 +47,9 @@ class MsgType(IntEnum):
     AUTH = 12   # C→S  증명: HMAC-SHA256(비밀번호, CHALLENGE의 숫자) 32바이트
     RENAME = 13 # C→S  이름 변경 (이전 이름, 새 이름) → 응답은 RESULT
     DELETE = 14 # C→S  파일 삭제 (이름) → 응답은 RESULT
+    PART = 15   # C→S  병렬 업로드: "이 연결로 파일의 [start, start+length) 구간을 보낼게요" (세션 ID 포함)
+    FINISH = 16 # C→S  병렬 업로드: "모든 구간을 보냈어요. 전체를 검증해 주세요" (세션 ID) → 응답은 RESULT
+    RGET = 17   # C→S  병렬 다운로드: "이 구간만 주세요" (start, length, 이름). 길이 0이면 크기·해시만 알려 달라는 뜻
 
 
 class ProtocolError(Exception):
@@ -226,6 +229,94 @@ def decode_delete(payload: bytes) -> str:
     if not 0 < len(payload) <= MAX_NAME_LEN:
         raise ProtocolError("DELETE 페이로드가 잘못됨")
     return payload.decode("utf-8")
+
+
+# ---- 병렬 전송 ------------------------------------------------------------------------
+#
+# 파일을 N개 구간으로 나눠 연결 N개로 동시에 보냅니다.
+#
+#   업로드:  연결마다  PART(세션 ID, 전체 크기, SHA-256, 구간, 이름) → ACCEPT → DATA... → END → RESULT
+#            모두 끝나면 FINISH(세션 ID) → RESULT   ← 서버가 파일 전체의 SHA-256을 확인하고 이름을 확정
+#   다운로드: 연결마다  RGET(구간, 이름) → OFFER(크기, SHA-256, 이름) → DATA... → END
+#
+# 세션 ID: 이 연결들이 '같은 파일 전송의 일부'임을 서버가 알아보게 하는 무작위 16바이트.
+SESSION_ID_SIZE = 16
+MAX_PARALLEL = 32
+
+# PART: [세션 ID 16][전체 크기 u64][SHA-256 32][구간 시작 u64][구간 길이 u64][파일 이름 UTF-8]
+_PART = struct.Struct(f"!{SESSION_ID_SIZE}sQ32sQQ")
+
+
+def encode_part(sid: bytes, size: int, digest: bytes, start: int, length: int, name: str) -> bytes:
+    name_bytes = name.encode("utf-8")
+    if len(name_bytes) > MAX_NAME_LEN:
+        raise ValueError("파일 이름이 너무 깁니다")
+    return _PART.pack(sid, size, digest, start, length) + name_bytes
+
+
+def decode_part(payload: bytes) -> tuple[bytes, int, bytes, int, int, str]:
+    if len(payload) <= _PART.size:
+        raise ProtocolError("PART 페이로드가 너무 짧음")
+    sid, size, digest, start, length = _PART.unpack_from(payload)
+    name_bytes = payload[_PART.size:]
+    if len(name_bytes) > MAX_NAME_LEN:
+        raise ProtocolError("파일 이름이 너무 김")
+    # 상대가 보낸 숫자는 믿지 않고 범위를 검사합니다 (구간이 파일 밖이면 엉뚱한 곳에 쓰게 됨)
+    if length == 0 or start + length > size:
+        raise ProtocolError("PART 구간이 파일 범위를 벗어남")
+    return sid, size, digest, start, length, name_bytes.decode("utf-8")
+
+
+# FINISH: [세션 ID 16]
+def encode_finish(sid: bytes) -> bytes:
+    return sid
+
+
+def decode_finish(payload: bytes) -> bytes:
+    if len(payload) != SESSION_ID_SIZE:
+        raise ProtocolError("FINISH 페이로드 크기가 잘못됨")
+    return payload
+
+
+# RGET: [구간 시작 u64][구간 길이 u64][파일 이름 UTF-8]
+_RGET = struct.Struct("!QQ")
+
+
+def encode_rget(start: int, length: int, name: str) -> bytes:
+    name_bytes = name.encode("utf-8")
+    if len(name_bytes) > MAX_NAME_LEN:
+        raise ValueError("파일 이름이 너무 깁니다")
+    return _RGET.pack(start, length) + name_bytes
+
+
+def decode_rget(payload: bytes) -> tuple[int, int, str]:
+    if len(payload) <= _RGET.size:
+        raise ProtocolError("RGET 페이로드가 너무 짧음")
+    start, length = _RGET.unpack_from(payload)
+    name_bytes = payload[_RGET.size:]
+    if len(name_bytes) > MAX_NAME_LEN:
+        raise ProtocolError("파일 이름이 너무 김")
+    return start, length, name_bytes.decode("utf-8")
+
+
+def split_ranges(size: int, n: int) -> list[tuple[int, int]]:
+    """[0, size) 를 n개 안팎의 이어지는 구간 [(start, length), ...] 으로 나눕니다.
+
+    경계는 CHUNK_SIZE 의 배수에 맞춥니다. 그래야 어느 구간도 조각이 중간에서 잘리지 않아
+    DATA 메시지 개수가 불필요하게 늘지 않습니다. 파일이 작아서 n개로 못 나누면 더 적게 나눕니다.
+    """
+    if size <= 0 or n <= 1:
+        return [(0, size)] if size > 0 else []
+    chunks = -(-size // CHUNK_SIZE)            # 올림 나눗셈: 전체 조각 수
+    n = min(n, chunks)
+    per, extra = divmod(chunks, n)              # 조각을 n명에게 고르게 (앞의 extra명이 하나씩 더)
+    ranges, pos = [], 0
+    for i in range(n):
+        count = per + (1 if i < extra else 0)
+        end = min(pos + count * CHUNK_SIZE, size)
+        ranges.append((pos, end - pos))
+        pos = end
+    return ranges
 
 
 # 비밀번호 증명 (CHALLENGE → AUTH)
