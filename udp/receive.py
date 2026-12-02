@@ -8,6 +8,7 @@ RUDP 수신 프로그램: UDP로 오는 파일을 받아 저장합니다.
 """
 
 import argparse
+import os
 
 from netsim import ImpairedSocket
 from rudp import make_udp_socket, serve_one
@@ -18,6 +19,9 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--out", default="received_udp", help="저장할 폴더")
+    parser.add_argument("--password", default=os.environ.get("RUDP_PASSWORD"),
+                        help="비밀번호. 같은 비밀번호를 아는 송신자만 받음 "
+                             "(명령줄은 화면·기록에 남으니 환경변수 RUDP_PASSWORD 권장)")
     sim = parser.add_argument_group("시뮬레이터 (이 프로그램이 보내는 ACK에 적용)")
     sim.add_argument("--loss", type=float, default=0.0, help="패킷 손실 확률 (0.05 = 5%%)")
     sim.add_argument("--delay-ms", type=float, default=0.0, help="편도 지연(밀리초)")
@@ -29,10 +33,11 @@ def main() -> None:
         sock = ImpairedSocket(sock, loss=args.loss, delay=args.delay_ms / 1000,
                               jitter=args.jitter_ms / 1000)
         print(f"[시뮬레이터] ACK에 손실 {args.loss:.0%}, 지연 {args.delay_ms}ms, 흔들림 {args.jitter_ms}ms 적용")
-    print(f"RUDP 수신 대기 중: UDP {args.host}:{args.port} → '{args.out}' 폴더 (종료: Ctrl+C)")
+    print(f"RUDP 수신 대기 중: UDP {args.host}:{args.port} → '{args.out}' 폴더"
+          f"{' [비밀번호 인증]' if args.password else ' [인증 없음: 누구나 보낼 수 있음]'} (종료: Ctrl+C)")
     try:
         while True:
-            serve_one(sock, args.out, log=print)
+            serve_one(sock, args.out, log=print, password=args.password)
     except KeyboardInterrupt:
         print("\n수신 프로그램을 종료합니다.")
 
