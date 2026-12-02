@@ -31,6 +31,8 @@ def main() -> int:
     parser.add_argument("--psize", type=int, default=1200, help="조각 크기(바이트)")
     parser.add_argument("--password", default=os.environ.get("RUDP_PASSWORD"),
                         help="비밀번호 (환경변수 RUDP_PASSWORD 권장). 수신 쪽과 같아야 함")
+    parser.add_argument("--encrypt", action="store_true",
+                        help="내용을 암호화해서 보냄 (비밀번호 필요, 수신 쪽도 --encrypt 여야 함)")
     sim = parser.add_argument_group("시뮬레이터 (이 프로그램이 보내는 패킷에 적용)")
     sim.add_argument("--loss", type=float, default=0.0, help="패킷 손실 확률 (0.05 = 5%%)")
     sim.add_argument("--delay-ms", type=float, default=0.0, help="편도 지연(밀리초)")
@@ -40,6 +42,8 @@ def main() -> int:
     sim.add_argument("--rate", type=float, default=0, help="병목 속도(바이트/초). 0이면 무제한")
     sim.add_argument("--queue", type=int, default=50, help="병목 앞 대기 줄 길이(패킷 수)")
     args = parser.parse_args()
+    if args.encrypt and not args.password:
+        parser.error("--encrypt 에는 비밀번호가 필요합니다 (--password 또는 환경변수 RUDP_PASSWORD)")
 
     sock = make_udp_socket("0.0.0.0", 0)
     impaired = any([args.loss, args.delay_ms, args.jitter_ms, args.dup, args.corrupt, args.rate])
@@ -58,12 +62,13 @@ def main() -> int:
             print(f"\r진행 {done:,}/{size:,} ({done * 100 // max(size, 1)}%)", end="", flush=True)
 
     mode = ("Stop-and-Wait" if args.window == 1 else f"슬라이딩 윈도우 {args.window}") + \
-           (" + 혼잡 제어" if args.cc else "") + (" + 비밀번호 인증" if args.password else "")
+           (" + 혼잡 제어" if args.cc else "") + (" + 비밀번호 인증" if args.password else "") + \
+           (" + 암호화" if args.encrypt else "")
     print(f"{args.file} ({size:,}바이트) → UDP {args.host}:{args.port}  [{mode}]")
     try:
         ok, message, st = send_file(sock, (args.host, args.port), args.file, window=args.window,
                                     cc=args.cc, psize=args.psize, progress=progress,
-                                    password=args.password)
+                                    password=args.password, encrypt=args.encrypt)
     except TransferError as e:
         print(f"\n[오류] {e}")
         return 1
